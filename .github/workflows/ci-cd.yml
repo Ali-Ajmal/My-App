@@ -1,0 +1,129 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write   # lets this job request an OIDC token to log in to AWS
+      contents: read    # lets actions/checkout read the repo
+
+    strategy:
+      matrix:
+        service: [client, server]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.service }} image
+        run: docker build -t todo-${{ matrix.service }}:ci ./${{ matrix.service }}
+
+      - name: Scan ${{ matrix.service }} image with Trivy
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: todo-${{ matrix.service }}:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # ---------- Everything below runs only on a push to main (not on PRs) ----------
+
+      - name: Configure AWS credentials (OIDC)
+        if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        if: github.event_name == 'push'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@333ae0114d9847e582ad37cfaaab7995fef8d9df # v2.2.0
+
+      - name: Tag and push ${{ matrix.service }} image to ECR
+        if: github.event_name == 'push'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE: todo-${{ matrix.service }}
+          TAG: ${{ github.sha }}
+        run: |
+          docker tag $IMAGE:ci $REGISTRY/$IMAGE:$TAG
+          docker push $REGISTRY/$IMAGE:$TAG
+
+  # ======================= CD: deploy to EC2 =======================
+  deploy:
+    needs: build                       # wait for BOTH matrix copies to pass
+    if: github.event_name == 'push'    # never deploy from a pull request
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    concurrency: production            # one deploy at a time
+
+    env:
+      EC2_HOST: ${{ vars.EC2_HOST }}
+      EC2_USER: ${{ vars.EC2_USER }}
+      APP_DIR: todo-app                # folder in the EC2 user's home directory
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@333ae0114d9847e582ad37cfaaab7995fef8d9df # v2.2.0
+
+      - name: Set up SSH key
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Create env files
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          CORS_ORIGIN: ${{ vars.CORS_ORIGIN }}
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          TAG: ${{ github.sha }}
+          CLIENT_PORT: ${{ vars.CLIENT_PORT || '8080' }}
+        run: |
+          umask 077
+          printf 'MONGODB_URI=%s\nCORS_ORIGIN=%s\n' "$MONGODB_URI" "$CORS_ORIGIN" > server.env
+          printf 'REGISTRY=%s\nTAG=%s\nCLIENT_PORT=%s\n' "$REGISTRY" "$TAG" "$CLIENT_PORT" > .env
+
+      - name: Copy files to EC2
+        run: |
+          ssh -i ~/.ssh/ec2.pem "$EC2_USER@$EC2_HOST" "mkdir -p ~/$APP_DIR"
+          scp -i ~/.ssh/ec2.pem docker-compose.prod.yml "$EC2_USER@$EC2_HOST:~/$APP_DIR/docker-compose.yml"
+          scp -i ~/.ssh/ec2.pem server.env .env "$EC2_USER@$EC2_HOST:~/$APP_DIR/"
+
+      - name: Pull new images and restart
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          aws ecr get-login-password | ssh -i ~/.ssh/ec2.pem "$EC2_USER@$EC2_HOST" \
+            "docker login --username AWS --password-stdin $REGISTRY"
+          ssh -i ~/.ssh/ec2.pem "$EC2_USER@$EC2_HOST" \
+            "cd ~/$APP_DIR && docker compose pull && docker compose up -d --remove-orphans && docker image prune -f"
+
+      - name: Remove SSH key and env files
+        if: always()
+        run: rm -f ~/.ssh/ec2.pem server.env .env

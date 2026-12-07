@@ -1,0 +1,22 @@
+# Production compose file: used on the EC2 server by the CI/CD deploy job.
+# Unlike docker-compose.yml (local dev), nothing is built here: the images
+# are pulled from ECR. REGISTRY, TAG and CLIENT_PORT come from the .env file
+# the pipeline writes next to this file; server.env holds the app's settings.
+
+services:
+  server:
+    image: ${REGISTRY}/todo-server:${TAG}
+    env_file: ./server.env          # MONGODB_URI, CORS_ORIGIN (written by the pipeline)
+    environment:
+      NODE_ENV: production
+    restart: unless-stopped
+
+  client:
+    image: ${REGISTRY}/todo-client:${TAG}
+    environment:
+      API_UPSTREAM: http://server:5000
+    ports:
+      - "${CLIENT_PORT:-8080}:8080"
+    depends_on:
+      - server
+    restart: unless-stopped
