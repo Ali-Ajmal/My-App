@@ -15,6 +15,13 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
+# npm/npx/corepack/yarn are only needed to install packages (done in the deps
+# stage). Removing them from the runtime image drops their bundled dependencies,
+# which are a common source of CVEs flagged by Trivy, and shrinks the image.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+           /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
 # The official node image ships with an unprivileged "node" user (uid 1000).
 # Files are owned by root and read-only to the app user.
 COPY --from=deps /app/node_modules ./node_modules
