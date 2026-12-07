@@ -19,6 +19,12 @@ RUN npm run build
 # nginx-unprivileged runs as user "nginx" (uid 101) and listens on 8080
 FROM nginxinc/nginx-unprivileged:1.29-alpine AS runtime
 
+# The base image can lag behind Alpine security fixes (openssl, curl, musl...).
+# Upgrade OS packages at build time, then drop back to the unprivileged user.
+USER root
+RUN apk upgrade --no-cache
+USER 101
+
 # Where nginx forwards /api requests (the server container)
 ENV API_UPSTREAM=http://server:5000
 
